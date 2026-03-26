@@ -1,0 +1,355 @@
+#!/usr/bin/env node
+
+const http = require("http");
+const readline = require("readline");
+const fs = require("fs");
+const path = require("path");
+
+const PORT = process.env.COPILOT_BRIDGE_PORT || 3141;
+const HOST = process.env.COPILOT_BRIDGE_HOST || "127.0.0.1";
+const BASE = `http://${HOST}:${PORT}`;
+
+const CWD = process.cwd();
+
+const args = process.argv.slice(2);
+const useStream = !args.includes("--no-stream");
+const model = args.find((a) => a.startsWith("--model="))?.split("=")[1] || "gpt-4o";
+const noContext = args.includes("--no-context");
+const sessionArg = args.find((a) => !a.startsWith("--"));
+const sessionId = sessionArg || `cli-${Date.now().toString(36)}`;
+
+const BOLD = "\x1b[1m";
+const CYAN = "\x1b[36m";
+const GREEN = "\x1b[32m";
+const DIM = "\x1b[2m";
+const RESET = "\x1b[0m";
+
+function getDirectoryListing(dir) {
+  try {
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    return entries
+      .map((e) => (e.isDirectory() ? `${e.name}/` : e.name))
+      .join("\n");
+  } catch (e) {
+    return `(unable to read directory: ${e.message})`;
+  }
+}
+
+function readFileContents(filePath) {
+  const resolved = path.resolve(CWD, filePath);
+  try {
+    const stat = fs.statSync(resolved);
+    if (stat.size > 100_000) {
+      return `(file too large: ${stat.size} bytes — only files under 100KB are included)`;
+    }
+    return fs.readFileSync(resolved, "utf-8");
+  } catch (e) {
+    return `(unable to read file: ${e.message})`;
+  }
+}
+
+function buildCwdContext() {
+  const listing = getDirectoryListing(CWD);
+  return `The user is working in the directory: ${CWD}\n\nFiles and folders in this directory:\n${listing}`;
+}
+
+const cwdContext = noContext ? "" : buildCwdContext();
+let contextSent = false;
+
+async function handleMessage(rl, message) {
+  // Special commands
+  if (message === "/models") {
+    try {
+      const models = await httpRequest("GET", "/models");
+      console.log(`\n${BOLD}Available models:${RESET}`);
+      for (const m of JSON.parse(models)) {
+        console.log(`  ${CYAN}${m.id}${RESET} — ${m.name} (${m.vendor}/${m.family})`);
+      }
+    } catch (e) {
+      console.error("Failed to list models:", e.message);
+    }
+    console.log();
+    return;
+  }
+
+  if (message === "/clear") {
+    try {
+      await httpRequest("DELETE", `/session/${sessionId}`);
+      console.log(`${DIM}Session cleared.${RESET}\n`);
+    } catch (e) {
+      console.error("Failed to clear session:", e.message);
+    }
+    return;
+  }
+
+  if (message === "/ls") {
+    const listing = getDirectoryListing(CWD);
+    console.log(`\n${BOLD}Files in ${CWD}:${RESET}\n${listing}\n`);
+    return;
+  }
+
+  if (message.startsWith("/read ")) {
+    const filePath = message.slice(6).trim();
+    if (!filePath) {
+      console.log(`${BOLD}Usage:${RESET} /read <file-path>\n`);
+      return;
+    }
+    const contents = readFileContents(filePath);
+    const resolved = path.resolve(CWD, filePath);
+    const contextMessage = `Here are the contents of the file "${resolved}":\n\`\`\`\n${contents}\n\`\`\`\nPlease acknowledge that you have read this file.`;
+    console.log(`${DIM}Sending contents of ${resolved} to Copilot...${RESET}`);
+    // Send as a regular message so Copilot has the file in context
+    rl.pause();
+    await handleMessage(rl, contextMessage);
+    return;
+  }
+
+  if (message === "/help") {
+    console.log(`
+${BOLD}Commands:${RESET}
+  /models     List available Copilot models
+  /clear      Clear conversation history
+  /ls         List files in current directory
+  /read FILE  Send file contents to Copilot as context
+  /help       Show this help
+  """         Start/end multiline input
+  Ctrl+C      Exit
+
+${DIM}Copilot automatically knows your current directory (${CWD})
+and its file listing. Ask it about your files directly!${RESET}
+`);
+    return;
+  }
+
+  // Send to Copilot
+  try {
+    // Prepend directory context to the first message only
+    let fullMessage = message;
+    if (cwdContext && !contextSent) {
+      fullMessage = `[Context: ${cwdContext}]\n\n${message}`;
+      contextSent = true;
+    }
+
+    const payload = JSON.stringify({
+      message: fullMessage,
+      sessionId,
+      ...(model && { model }),
+    });
+
+    if (useStream) {
+      process.stdout.write(`\n${CYAN}Copilot >${RESET} `);
+      await streamChat(payload);
+      console.log("\n");
+    } else {
+      process.stdout.write(`\n${DIM}Thinking...${RESET}`);
+      const result = await httpRequest("POST", "/chat", payload);
+      const data = JSON.parse(result);
+      process.stdout.clearLine(0);
+      process.stdout.cursorTo(0);
+      console.log(`${CYAN}Copilot >${RESET} ${data.response}\n`);
+    }
+  } catch (e) {
+    console.error(`\n${BOLD}Error:${RESET} ${e.message}\n`);
+  }
+}
+
+async function main() {
+  // Check server health
+  try {
+    await httpRequest("GET", "/health");
+  } catch {
+    console.error(
+      `${BOLD}Error:${RESET} Cannot reach Copilot Bridge at ${BASE}`
+    );
+    console.error(
+      `Make sure VS Code is running with the Copilot Bridge extension active.`
+    );
+    process.exit(1);
+  }
+
+  console.log(`${CYAN}${BOLD}Copilot Bridge CLI${RESET}`);
+  console.log(`${DIM}Connected to ${BASE} | Session: ${sessionId}${RESET}`);
+  if (!noContext) {
+    console.log(`${DIM}Working directory: ${CWD}${RESET}`);
+  }
+  console.log(
+    `${DIM}Type your message and press Enter. Use /help for commands. Ctrl+C to exit.${RESET}`
+  );
+  console.log();
+
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+    prompt: `${GREEN}You >${RESET} `,
+  });
+
+  rl.prompt();
+
+  let multilineBuffer = "";
+  let inMultiline = false;
+
+  rl.on("line", (line) => {
+    // Multiline mode: start with """ and end with """
+    if (line.trim() === '"""' && !inMultiline) {
+      inMultiline = true;
+      multilineBuffer = "";
+      process.stdout.write(`${DIM}... ${RESET}`);
+      return;
+    }
+    if (inMultiline) {
+      if (line.trim() === '"""') {
+        inMultiline = false;
+        line = multilineBuffer;
+      } else {
+        multilineBuffer += (multilineBuffer ? "\n" : "") + line;
+        process.stdout.write(`${DIM}... ${RESET}`);
+        return;
+      }
+    }
+
+    const message = line.trim();
+    if (!message) {
+      rl.prompt();
+      return;
+    }
+
+    // Pause readline so it doesn't process input or emit 'close' while we await
+    rl.pause();
+
+    handleMessage(rl, message).finally(() => {
+      rl.resume();
+      rl.prompt();
+    });
+  });
+
+  rl.on("close", () => {
+    console.log(`\n${DIM}Goodbye!${RESET}`);
+    process.exit(0);
+  });
+}
+
+function httpRequest(method, path, body) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(path, BASE);
+    const opts = {
+      hostname: url.hostname,
+      port: url.port,
+      path: url.pathname,
+      method,
+      headers: { "Content-Type": "application/json" },
+    };
+
+    const req = http.request(opts, (res) => {
+      let data = "";
+      res.on("data", (chunk) => (data += chunk));
+      res.on("end", () => {
+        if (res.statusCode >= 400) {
+          try {
+            const err = JSON.parse(data);
+            reject(new Error(err.error || `HTTP ${res.statusCode}`));
+          } catch {
+            reject(new Error(`HTTP ${res.statusCode}: ${data}`));
+          }
+        } else {
+          resolve(data);
+        }
+      });
+    });
+
+    req.on("error", reject);
+    if (body) req.write(body);
+    req.end();
+  });
+}
+
+let activeRequest = null;
+
+function streamChat(body) {
+  return new Promise((resolve, reject) => {
+    const url = new URL("/chat/stream", BASE);
+    const opts = {
+      hostname: url.hostname,
+      port: url.port,
+      path: url.pathname,
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      timeout: 30000,
+    };
+
+    const req = http.request(opts, (res) => {
+      if (res.statusCode >= 400) {
+        let data = "";
+        res.on("data", (chunk) => (data += chunk));
+        res.on("end", () => {
+          activeRequest = null;
+          try {
+            reject(new Error(JSON.parse(data).error));
+          } catch {
+            reject(new Error(`HTTP ${res.statusCode}`));
+          }
+        });
+        return;
+      }
+
+      let buffer = "";
+      res.on("data", (raw) => {
+        buffer += raw.toString();
+        const lines = buffer.split("\n");
+        buffer = lines.pop(); // keep incomplete line
+
+        for (const line of lines) {
+          if (line.startsWith("data: ")) {
+            try {
+              const evt = JSON.parse(line.slice(6));
+              if (evt.chunk) {
+                process.stdout.write(evt.chunk);
+              }
+              if (evt.error) {
+                process.stdout.write(`\n${BOLD}Error from Copilot:${RESET} ${evt.error}`);
+              }
+            } catch {
+              // skip malformed events
+            }
+          }
+        }
+      });
+
+      res.on("end", () => {
+        activeRequest = null;
+        resolve();
+      });
+    });
+
+    req.on("timeout", () => {
+      req.destroy();
+      activeRequest = null;
+      reject(new Error("Request timed out"));
+    });
+
+    req.on("error", (err) => {
+      activeRequest = null;
+      if (err.message === "socket hang up") {
+        resolve(); // aborted by user
+      } else {
+        reject(err);
+      }
+    });
+
+    activeRequest = req;
+    req.write(body);
+    req.end();
+  });
+}
+
+process.on("SIGINT", () => {
+  if (activeRequest) {
+    activeRequest.destroy();
+    activeRequest = null;
+    console.log(`\n${DIM}(request cancelled)${RESET}\n`);
+  } else {
+    console.log(`\n${DIM}Goodbye!${RESET}`);
+    process.exit(0);
+  }
+});
+
+main();
